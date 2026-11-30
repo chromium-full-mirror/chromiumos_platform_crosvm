@@ -1822,22 +1822,26 @@ mod tests {
         let paths = [path_cstr.as_ptr()];
 
         let start = std::time::Instant::now();
-        // Call with 10ms timeout.
+        // Call with 100ms timeout.
         // SAFETY: safe because FFI arguments are valid CStrings.
         let result = unsafe {
             crosvm_device_client_fs_allowlist_add(
                 socket_path_cstr.as_ptr(),
                 paths.as_ptr(),
                 paths.len(),
-                10, // 10ms
+                100, // 100ms
             )
         };
         let duration = start.elapsed();
 
         // It should fail.
         assert!(!result);
-        // It should take roughly 10ms, definitely less than 2s.
-        assert!(duration >= Duration::from_millis(10));
+        // Allow slack between kernel SO_RCVTIMEO jiffies and monotonic Instant (definitely less
+        // than the 2s server sleep).
+        assert!(
+            duration >= Duration::from_millis(50),
+            "expected duration >= 50ms for 100ms timeout, got {duration:?}"
+        );
 
         server_thread.join().unwrap();
     }
