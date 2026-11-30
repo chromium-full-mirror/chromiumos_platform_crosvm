@@ -92,6 +92,19 @@ pub struct PackedDescEvent {
 }
 
 impl PackedDescEvent {
+    /// Decodes a packed event suppression structure from a little-endian `u32`.
+    pub(crate) fn from_u32(raw: u32) -> Self {
+        Self {
+            desc: Le16::from(raw as u16),
+            flag: Le16::from((raw >> 16) as u16),
+        }
+    }
+
+    /// Encodes this event suppression structure as a single little-endian `u32`.
+    pub(crate) fn to_u32(self) -> u32 {
+        u32::from(u16::from(self.desc)) | (u32::from(u16::from(self.flag)) << 16)
+    }
+
     pub fn notification_type(&self) -> PackedNotificationType {
         let flag: u16 = self.flag.into();
 
@@ -115,7 +128,7 @@ pub enum PackedNotificationType {
     Desc(u16),
 }
 
-pub struct PackedDescriptorChain<'m> {
+pub struct PackedDescriptorChain {
     avail_wrap_counter: bool,
 
     /// Current descriptor index within `desc_table`, or `None` if the iterator is exhausted.
@@ -130,40 +143,37 @@ pub struct PackedDescriptorChain<'m> {
 
     queue_size: u16,
 
-    mem: &'m GuestMemory,
     desc_table: GuestAddress,
 }
 
-impl<'m> PackedDescriptorChain<'m> {
-    /// Construct a new iterator over a split virtqueue descriptor chain.
+impl PackedDescriptorChain {
+    /// Construct a new iterator over a packed virtqueue descriptor chain.
     ///
     /// # Arguments
-    /// * `mem` - The [`GuestMemory`] containing the descriptor chain.
     /// * `desc_table` - Guest physical address of the descriptor table.
     /// * `queue_size` - Total number of entries in the descriptor table.
+    /// * `avail_wrap_counter` - Current device wrap counter polarity.
     /// * `index` - The index of the first descriptor in the chain.
     pub fn new(
-        mem: &'m GuestMemory,
         desc_table: GuestAddress,
         queue_size: u16,
         avail_wrap_counter: bool,
         index: u16,
-    ) -> PackedDescriptorChain<'m> {
+    ) -> PackedDescriptorChain {
         trace!("starting packed descriptor chain head={index}");
         PackedDescriptorChain {
             index: Some(index),
             count: 0,
             id: None,
             queue_size,
-            mem,
             desc_table,
             avail_wrap_counter,
         }
     }
 }
 
-impl DescriptorChainIter for PackedDescriptorChain<'_> {
-    fn next(&mut self) -> Result<Option<Descriptor>> {
+impl DescriptorChainIter for PackedDescriptorChain {
+    fn next(&mut self, mem: &GuestMemory) -> Result<Option<Descriptor>> {
         let index = match self.index {
             Some(index) => index,
             None => {
@@ -187,8 +197,7 @@ impl DescriptorChainIter for PackedDescriptorChain<'_> {
             .desc_table
             .checked_add((index as u64) * 16)
             .context("integer overflow")?;
-        let desc = self
-            .mem
+        let desc = mem
             .read_obj_from_addr::<PackedDesc>(desc_addr)
             .with_context(|| format!("failed to read desc {:#x}", desc_addr.offset()))?;
 
@@ -249,5 +258,18 @@ impl DescriptorChainIter for PackedDescriptorChain<'_> {
 
     fn id(&self) -> Option<u16> {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_desc_event_u32_round_trip() {
+        let event = PackedDescEvent::from_u32(0x8001_1234);
+        assert_eq!(u16::from(event.desc), 0x1234);
+        assert_eq!(u16::from(event.flag), 0x8001);
+        assert_eq!(event.to_u32(), 0x8001_1234);
     }
 }
