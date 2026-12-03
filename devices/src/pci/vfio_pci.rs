@@ -33,7 +33,6 @@ use resources::AllocOptions;
 use resources::MmioType;
 use resources::SystemAllocator;
 use sync::Mutex;
-use vfio_sys::vfio::VFIO_PCI_ACPI_NTFY_IRQ_INDEX;
 use vfio_sys::*;
 use vm_control::api::VmMemoryClient;
 use vm_control::DeviceControlRequest;
@@ -46,9 +45,7 @@ use vm_control::VmMemoryRegionId;
 use vm_control::VmMemorySource;
 
 use crate::pci::acpi::DeviceVcfgRegister;
-use crate::pci::acpi::DsmMethod;
 use crate::pci::acpi::PowerResourceMethod;
-use crate::pci::acpi::SHM_OFFSET;
 use crate::pci::msi::MsiConfig;
 use crate::pci::msi::MsiStatus;
 use crate::pci::msi::PCI_MSI_FLAGS;
@@ -75,8 +72,6 @@ use crate::pci::PciBarRegionType;
 use crate::pci::PciCapabilityID;
 use crate::pci::PciClassCode;
 use crate::pci::PciInterruptPin;
-use crate::pci::PCI_VCFG_DSM;
-use crate::pci::PCI_VCFG_NOTY;
 use crate::pci::PCI_VCFG_PM;
 use crate::pci::PCI_VENDOR_ID_INTEL;
 use crate::vfio::VfioDevice;
@@ -521,18 +516,14 @@ impl VfioPciWorker {
         &mut self,
         req_irq_evt: Event,
         wakeup_evt: Event,
-        acpi_notify_evt: Event,
         kill_evt: Event,
         msix_evt: Vec<Event>,
         is_in_low_power: Arc<Mutex<bool>>,
-        gpe: Option<u32>,
-        notification_val: Arc<Mutex<Vec<u32>>>,
     ) {
-        #[derive(EventToken, Debug)]
+        #[derive(EventToken)]
         enum Token {
             ReqIrq,
             WakeUp,
-            AcpiNotifyEvent,
             Kill,
             MsixIrqi { index: usize },
         }
@@ -540,7 +531,6 @@ impl VfioPciWorker {
         let wait_ctx: WaitContext<Token> = match WaitContext::build_with(&[
             (&req_irq_evt, Token::ReqIrq),
             (&wakeup_evt, Token::WakeUp),
-            (&acpi_notify_evt, Token::AcpiNotifyEvent),
             (&kill_evt, Token::Kill),
         ]) {
             Ok(pc) => pc,
@@ -617,24 +607,6 @@ impl VfioPciWorker {
                             }
                         }
                     }
-                    Token::AcpiNotifyEvent => {
-                        if let Some(gpe) = gpe {
-                            if let Ok(val) = base::EventExt::read_count(&acpi_notify_evt) {
-                                notification_val.lock().push(val as u32);
-                                let request = DeviceControlRequest::Gpe {
-                                    gpe,
-                                    clear_evt: None,
-                                };
-                                if self.vm_socket.send(&request).is_ok() {
-                                    if let Err(e) = self.vm_socket.recv::<DeviceControlResponse>() {
-                                        error!("{} failed to send GPE: {}", self.name.clone(), e);
-                                    }
-                                }
-                            } else {
-                                error!("{} failed to read acpi_notify_evt", self.name.clone());
-                            }
-                        }
-                    }
                     Token::Kill => break 'wait,
                 }
             }
@@ -680,7 +652,6 @@ pub struct VfioPciDevice {
     preferred_address: PciAddress,
     pci_address: Option<PciAddress>,
     interrupt_evt: Option<IrqLevelEvent>,
-    acpi_notification_evt: Option<Event>,
     mmio_regions: Vec<PciBarConfiguration>,
     io_regions: Vec<PciBarConfiguration>,
     pm_cap: Option<Arc<Mutex<VfioPmCap>>>,
@@ -696,11 +667,8 @@ pub struct VfioPciDevice {
     sysfs_path: PathBuf,
     // PCI Express Extended Capabilities
     ext_caps: Vec<ExtCap>,
-    vcfg_shm_mmap: Option<MemoryMapping>,
     mapped_mmio_bars: BTreeMap<PciBarIndex, (u64, Vec<VmMemoryRegionId>)>,
     activated: bool,
-    acpi_notifier_val: Arc<Mutex<Vec<u32>>>,
-    gpe: Option<u32>,
     base_class_code: PciClassCode,
 }
 
@@ -849,7 +817,6 @@ impl VfioPciDevice {
             preferred_address,
             pci_address: None,
             interrupt_evt: None,
-            acpi_notification_evt: None,
             mmio_regions: Vec::new(),
             io_regions: Vec::new(),
             pm_cap,
@@ -864,11 +831,8 @@ impl VfioPciDevice {
             vm_socket_vm: Some(vfio_device_socket_vm),
             sysfs_path: sysfs_path.to_path_buf(),
             ext_caps,
-            vcfg_shm_mmap: None,
             mapped_mmio_bars: BTreeMap::new(),
             activated: false,
-            acpi_notifier_val: Arc::new(Mutex::new(Vec::new())),
-            gpe: None,
             base_class_code,
         })
     }
@@ -884,38 +848,6 @@ impl VfioPciDevice {
 
     fn is_intel_gfx(&self) -> bool {
         matches!(self.device_data, Some(DeviceData::IntelGfxData { .. }))
-    }
-
-    fn enable_acpi_notification(&mut self) -> Result<(), PciDeviceError> {
-        if let Some(ref acpi_notification_evt) = self.acpi_notification_evt {
-            return self
-                .device
-                .acpi_notification_evt_enable(acpi_notification_evt, VFIO_PCI_ACPI_NTFY_IRQ_INDEX)
-                .map_err(|_| PciDeviceError::AcpiNotifySetupFailed);
-        }
-        Err(PciDeviceError::AcpiNotifySetupFailed)
-    }
-
-    #[allow(dead_code)]
-    fn disable_acpi_notification(&mut self) -> Result<(), PciDeviceError> {
-        if let Some(ref _acpi_notification_evt) = self.acpi_notification_evt {
-            return self
-                .device
-                .acpi_notification_disable(VFIO_PCI_ACPI_NTFY_IRQ_INDEX)
-                .map_err(|_| PciDeviceError::AcpiNotifyDeactivationFailed);
-        }
-        Err(PciDeviceError::AcpiNotifyDeactivationFailed)
-    }
-
-    #[allow(dead_code)]
-    fn test_acpi_notification(&mut self, val: u32) -> Result<(), PciDeviceError> {
-        if let Some(ref _acpi_notification_evt) = self.acpi_notification_evt {
-            return self
-                .device
-                .acpi_notification_test(VFIO_PCI_ACPI_NTFY_IRQ_INDEX, val)
-                .map_err(|_| PciDeviceError::AcpiNotifyTestFailed);
-        }
-        Err(PciDeviceError::AcpiNotifyTestFailed)
     }
 
     fn enable_intx(&mut self) {
@@ -1299,24 +1231,6 @@ impl VfioPciDevice {
         };
         self.pm_evt = Some(self_pm_evt);
 
-        let (self_acpi_notify_evt, acpi_notify_evt) =
-            match Event::new().and_then(|e| Ok((e.try_clone()?, e))) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!(
-                        "{} failed creating ACPI Event pair: {}",
-                        self.debug_label(),
-                        e
-                    );
-                    return;
-                }
-            };
-        self.acpi_notification_evt = Some(self_acpi_notify_evt);
-
-        if let Err(e) = self.enable_acpi_notification() {
-            error!("{}: {}", self.debug_label(), e);
-        }
-
         let mut msix_evt = Vec::new();
         if let Some(msix_cap) = &self.msix_cap {
             msix_evt = msix_cap.lock().clone_msix_evt();
@@ -1328,8 +1242,6 @@ impl VfioPciDevice {
         let pm_cap = self.pm_cap.clone();
         let msix_cap = self.msix_cap.clone();
         let is_in_low_power = self.is_in_low_power.clone();
-        let gpe_nr = self.gpe;
-        let notification_val = self.acpi_notifier_val.clone();
         self.worker_thread = Some(WorkerThread::start("vfio_pci", move |kill_evt| {
             let mut worker = VfioPciWorker {
                 address,
@@ -1339,16 +1251,7 @@ impl VfioPciDevice {
                 pm_cap,
                 msix_cap,
             };
-            worker.run(
-                req_evt,
-                pm_evt,
-                acpi_notify_evt,
-                kill_evt,
-                msix_evt,
-                is_in_low_power,
-                gpe_nr,
-                notification_val,
-            );
+            worker.run(req_evt, pm_evt, kill_evt, msix_evt, is_in_low_power);
             worker
         }));
         self.activated = true;
@@ -1959,16 +1862,6 @@ impl PciDevice for VfioPciDevice {
     }
 
     fn read_virtual_config_register(&self, reg_idx: usize) -> u32 {
-        if reg_idx == PCI_VCFG_NOTY {
-            let mut q = self.acpi_notifier_val.lock();
-            let mut val = 0;
-            if !q.is_empty() {
-                val = q.remove(0);
-            }
-            drop(q);
-            return val;
-        }
-
         warn!(
             "{} read unsupported vcfg register {}",
             self.debug_label(),
@@ -1996,29 +1889,6 @@ impl PciDevice for VfioPciDevice {
                         let _ = self.device.pm_low_power_exit();
                     }
                 };
-            }
-            PCI_VCFG_DSM => {
-                if let Some(shm) = &self.vcfg_shm_mmap {
-                    let mut args = [0u8; 4096];
-                    if let Err(e) = shm.read_slice(&mut args, 0) {
-                        error!("failed to read DSM Args: {}", e);
-                        return;
-                    }
-                    let res = match self.device.acpi_dsm(&args) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            error!("failed to call DSM: {}", e);
-                            return;
-                        }
-                    };
-                    if let Err(e) = shm.write_slice(&res, 0) {
-                        error!("failed to write DSM result: {}", e);
-                        return;
-                    }
-                    if let Err(e) = shm.msync() {
-                        error!("failed to msync: {}", e)
-                    }
-                }
             }
             _ => warn!(
                 "{} write unsupported vcfg register {}",
@@ -2078,41 +1948,18 @@ impl PciDevice for VfioPciDevice {
 
     fn generate_acpi_methods(&mut self) -> (Vec<u8>, Option<(u32, MemoryMapping)>) {
         let mut amls = Vec::new();
-        let mut shm = None;
         if let Some(pci_address) = self.pci_address {
             let vcfg_offset = pci_address.to_config_address(0, 13);
-            if let Ok(vcfg_register) = DeviceVcfgRegister::new(vcfg_offset) {
-                vcfg_register.to_aml_bytes(&mut amls);
-                shm = vcfg_register
-                    .create_shm_mmap()
-                    .map(|shm| (vcfg_offset + SHM_OFFSET, shm));
-                self.vcfg_shm_mmap = vcfg_register.create_shm_mmap();
-                // All vfio-pci devices should have virtual _PRx method, otherwise
-                // host couldn't know whether device has enter into suspend state,
-                // host would always think it is in active state, so its parent PCIe
-                // switch couldn't enter into suspend state.
-                PowerResourceMethod {}.to_aml_bytes(&mut amls);
-                // TODO: WIP: Ideally, we should generate DSM only if the physical
-                // device has a _DSM; however, such information is not provided by
-                // Linux. As a temporary workaround, we chech whether there is an
-                // associated ACPI companion device node and skip generating guest
-                // _DSM if there is none.
-                let acpi_path = self.sysfs_path.join("firmware_node/path");
-                if acpi_path.exists() {
-                    DsmMethod {}.to_aml_bytes(&mut amls);
-                }
-            }
+            let vcfg_register = DeviceVcfgRegister::new(vcfg_offset);
+            vcfg_register.to_aml_bytes(&mut amls);
+            // All vfio-pci devices should have virtual _PRx method, otherwise
+            // host couldn't know whether device has enter into suspend state,
+            // host would always think it is in active state, so its parent PCIe
+            // switch couldn't enter into suspend state.
+            PowerResourceMethod {}.to_aml_bytes(&mut amls);
         }
 
-        (amls, shm)
-    }
-
-    fn set_gpe(&mut self, resources: &mut SystemAllocator) -> Option<u32> {
-        if let Some(gpe_nr) = resources.allocate_gpe() {
-            base::debug!("set_gpe: gpe-nr {} addr {:?}", gpe_nr, self.pci_address);
-            self.gpe = Some(gpe_nr);
-        }
-        self.gpe
+        (amls, None)
     }
 }
 
