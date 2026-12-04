@@ -288,7 +288,7 @@ fn get_gpu_render_server_environment(
     Ok(env.iter().map(|(k, v)| format!("{k}={v}")).collect())
 }
 
-pub fn start_gpu_render_server(
+fn start_gpu_render_server(
     cfg: &Config,
     render_server_parameters: &GpuRenderServerParameters,
 ) -> Result<(Minijail, SafeDescriptor)> {
@@ -406,6 +406,26 @@ pub fn start_gpu_render_server(
     }
 
     Ok((jail, SafeDescriptor::from(client_socket)))
+}
+
+pub fn setup_gpu_render_server(
+    cfg: &Config,
+) -> Result<(Option<ScopedMinijail>, Option<SafeDescriptor>)> {
+    match (&cfg.gpu_render_server_parameters, cfg.gpu_render_server_fd) {
+        (Some(_), Some(_)) => {
+            bail!("`--gpu-render-server` and `--gpu-render-server-fd` cannot be used together")
+        }
+        (Some(parameters), None) => {
+            let (jail, fd) = start_gpu_render_server(cfg, parameters)?;
+            Ok((Some(ScopedMinijail(jail)), Some(fd)))
+        }
+        (None, Some(raw_fd)) => {
+            let fd = safe_descriptor_from_cmdline_fd(&raw_fd)
+                .context("failed to validate --gpu-render-server-fd")?;
+            Ok((None, Some(fd)))
+        }
+        (None, None) => Ok((None, None)),
+    }
 }
 
 #[cfg(test)]
