@@ -1554,7 +1554,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         delay_rt: cfg.delay_rt,
         no_i8042: cfg.no_i8042,
         no_rtc: cfg.no_rtc,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         smbios: cfg.smbios.clone(),
         host_cpu_topology: cfg.host_cpu_topology,
         itmt: cfg.itmt,
@@ -2402,6 +2402,13 @@ fn run_vm(
         })
         .collect();
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let pflash_jail = if cfg.pflash_parameters.is_some() {
+        simple_jail(cfg.jail_config.as_ref(), "block_device")?
+    } else {
+        None
+    };
+
     let mut linux = Arch::build_vm(
         components,
         arch_memory_layout,
@@ -2417,8 +2424,8 @@ fn run_vm(
         &mut vcpu_ids,
         cfg.dump_device_tree_blob.clone(),
         simple_jail(cfg.jail_config.as_ref(), "serial_device")?,
-        #[cfg(target_arch = "x86_64")]
-        simple_jail(cfg.jail_config.as_ref(), "block_device")?,
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        pflash_jail,
         #[cfg(target_arch = "x86_64")]
         simple_jail(cfg.jail_config.as_ref(), "fw_cfg_device")?,
         #[cfg(feature = "swap")]

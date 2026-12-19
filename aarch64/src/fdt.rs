@@ -304,6 +304,7 @@ fn create_chosen_node(
     cmdline: &str,
     initrd: Option<(GuestAddress, u32)>,
     stdout_path: Option<&str>,
+    oem_strings: &[String],
 ) -> Result<()> {
     let chosen_node = fdt.root_mut().subnode_mut("chosen")?;
     chosen_node.set_prop("linux,pci-probe-only", 1u32)?;
@@ -311,6 +312,18 @@ fn create_chosen_node(
     if let Some(stdout_path) = stdout_path {
         // Used by android bootloader for boot console output
         chosen_node.set_prop("stdout-path", stdout_path)?;
+    }
+    if !oem_strings.is_empty() {
+        // An empty entry would be encoded as a lone NUL byte, which string list readers that stop
+        // at the first empty string (such as cros_fdt's `Vec<String>` conversion) treat as the end
+        // of the list.
+        if let Some(index) = oem_strings.iter().position(String::is_empty) {
+            return Err(Error::InvalidString(format!(
+                "oem-strings entry {index} is empty"
+            )));
+        }
+        let refs: Vec<&str> = oem_strings.iter().map(String::as_str).collect();
+        chosen_node.set_prop("oem-strings", refs.as_slice())?;
     }
 
     let kaslr_seed: u64 = rand::random();
@@ -349,6 +362,19 @@ fn create_config_node(fdt: &mut Fdt, kernel_region: AddressRange) -> Result<()> 
 fn create_kvm_cpufreq_node(fdt: &mut Fdt) -> Result<()> {
     let vcf_node = fdt.root_mut().subnode_mut("cpufreq")?;
     vcf_node.set_prop("compatible", "virtual,kvm-cpufreq")?;
+    Ok(())
+}
+
+fn create_pflash_node(fdt: &mut Fdt, base: u64, size: u64, block_size: u32) -> Result<()> {
+    let flash_name = format!("flash@{base:x}");
+    let reg = [base, size];
+    let flash_node = fdt.root_mut().subnode_mut(&flash_name)?;
+    flash_node.set_prop("compatible", "cfi-flash")?;
+    flash_node.set_prop("reg", &reg)?;
+    // devices::Pflash::write only accepts 1-byte bus accesses and does not
+    // support CFI queries, so advertise erase-size explicitly.
+    flash_node.set_prop("bank-width", 1u32)?;
+    flash_node.set_prop("erase-size", block_size)?;
     Ok(())
 }
 
@@ -663,6 +689,8 @@ pub fn create_fdt(
     serial_devices: &[SerialDeviceInfo],
     virt_cpufreq_v2: bool,
     enable_nested: bool,
+    pflash_region: Option<(u64, u64, u32)>,
+    oem_strings: &[String],
 ) -> Result<()> {
     let mut fdt = Fdt::new(&[]);
     let mut phandles_key_cache = Vec::new();
@@ -682,7 +710,13 @@ pub fn create_fdt(
     let stdout_path = serial_devices
         .first()
         .map(|first_serial| format!("/U6_16550A@{:x}", first_serial.address));
-    create_chosen_node(&mut fdt, cmdline, initrd, stdout_path.as_deref())?;
+    create_chosen_node(
+        &mut fdt,
+        cmdline,
+        initrd,
+        stdout_path.as_deref(),
+        oem_strings,
+    )?;
     create_config_node(&mut fdt, kernel_region)?;
     create_memory_node(&mut fdt, guest_mem)?;
 
@@ -748,6 +782,9 @@ pub fn create_fdt(
     }
     create_vmwdt_node(&mut fdt, vmwdt_cfg, num_vcpus)?;
     create_kvm_cpufreq_node(&mut fdt)?;
+    if let Some((base, size, block_size)) = pflash_region {
+        create_pflash_node(&mut fdt, base, size, block_size)?;
+    }
     vm_generator(&mut fdt, &phandles)?;
     if vcpu_properties.values().any(|p| !p.frequencies.is_empty()) {
         if virt_cpufreq_v2 {
@@ -932,5 +969,61 @@ mod tests {
 
         let symbols = fdt.get_node("/__symbols__").unwrap();
         assert_eq!(symbols.get_prop::<String>(TEST_SYMBOL).unwrap(), TEST_PATH);
+    }
+
+    #[test]
+    fn pflash_node_cfi_flash_properties() {
+        for block_size in [4096u32, 0x1_0000] {
+            let mut fdt = Fdt::new(&[]);
+            create_pflash_node(&mut fdt, 0x0400_0000, 0x0008_4000, block_size).unwrap();
+            let node = fdt.get_node("/flash@4000000").unwrap();
+            assert_eq!(node.get_prop::<String>("compatible").unwrap(), "cfi-flash");
+            assert_eq!(
+                node.get_prop::<Vec<u64>>("reg").unwrap(),
+                vec![0x0400_0000, 0x0008_4000]
+            );
+            assert_eq!(node.get_prop::<u32>("bank-width").unwrap(), 1);
+            assert_eq!(node.get_prop::<u32>("erase-size").unwrap(), block_size);
+        }
+    }
+
+    #[test]
+    fn chosen_node_oem_strings_optional_and_multi() {
+        let mut fdt = Fdt::new(&[]);
+        create_chosen_node(&mut fdt, "", None, None, &[]).unwrap();
+        assert!(fdt
+            .get_node("/chosen")
+            .unwrap()
+            .get_prop::<Vec<u8>>("oem-strings")
+            .is_none());
+
+        let mut fdt = Fdt::new(&[]);
+        let strings = vec!["key1=val1".to_string(), "key2=val2".to_string()];
+        create_chosen_node(&mut fdt, "", None, None, &strings).unwrap();
+        assert_eq!(
+            fdt.get_node("/chosen")
+                .unwrap()
+                .get_prop::<Vec<String>>("oem-strings")
+                .unwrap(),
+            strings
+        );
+    }
+
+    #[test]
+    fn chosen_node_oem_strings_rejects_empty_entry() {
+        let empty_first = vec!["".to_string(), "key1=val1".to_string()];
+        let empty_middle = vec![
+            "key1=val1".to_string(),
+            "".to_string(),
+            "key2=val2".to_string(),
+        ];
+        for strings in [empty_first, empty_middle] {
+            let mut fdt = Fdt::new(&[]);
+            let err = create_chosen_node(&mut fdt, "", None, None, &strings).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidString(_)),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 }
