@@ -269,10 +269,16 @@ impl SplitQueue {
     fn get_avail_flag(&self, flag: u16) -> bool {
         fence(Ordering::SeqCst);
 
-        let avail_flags: u16 = self
-            .mem
-            .read_obj_from_addr_volatile(self.avail_ring)
-            .unwrap();
+        // `new` validated `avail_ring` alignment (2) and size (`6 + 2 * size`), so `avail.flags`
+        // at offset 0 is in bounds and 2-byte aligned. Load atomically to match concurrent driver
+        // atomic stores.
+        let avail_flags = u16::from_le(
+            self.mem
+                .get_slice_at_addr(self.avail_ring, size_of::<u16>())
+                .unwrap()
+                .load_atomic_u16(0, Ordering::Relaxed)
+                .expect("avail_ring.flags is in bounds and aligned"),
+        );
 
         avail_flags & flag == flag
     }
@@ -288,10 +294,16 @@ impl SplitQueue {
         fence(Ordering::SeqCst);
 
         let used_event_addr = self.avail_ring.unchecked_add(4 + 2 * u64::from(self.size));
-        let used_event: u16 = self
-            .mem
-            .read_obj_from_addr_volatile(used_event_addr)
-            .unwrap();
+        // `new` validated `avail_ring` alignment (2) and size (`6 + 2 * size`), so `used_event`
+        // at `avail_ring + 4 + 2 * size` is in bounds and 2-byte aligned. Load atomically to
+        // match concurrent driver atomic stores.
+        let used_event = u16::from_le(
+            self.mem
+                .get_slice_at_addr(used_event_addr, size_of::<u16>())
+                .unwrap()
+                .load_atomic_u16(0, Ordering::Relaxed)
+                .expect("used_event is in bounds and aligned"),
+        );
 
         Wrapping(used_event)
     }
@@ -308,11 +320,10 @@ impl SplitQueue {
             .unwrap();
 
         // Check if the driver has published any new descriptors beyond `self.next_avail`.
-        // On the `pop_peeked` path (and when `try_pop_length` returns `Some`) under `EVENT_IDX`,
-        // `set_avail_event` already emitted a `SeqCst` fence after storing `avail_event` before
-        // this `avail.idx` load; `try_pop_length`'s `None` path does not re-poll `peek()` and is
-        // tracked separately in b/597067199. If new descriptors exist, the `Acquire` fence below
-        // orders descriptor reads after reading `avail.idx`.
+        // Under `EVENT_IDX`, `pop_peeked` and `try_pop_length` emit a `SeqCst` fence in
+        // `set_avail_event` after storing `avail_event` before the final `peek()` that returns
+        // `None` to the caller; if new descriptors exist, the `Acquire` fence below orders
+        // descriptor reads after reading `avail.idx`.
         // `new` validated `avail_ring` alignment (2) and size, so `idx` at offset 2 is in bounds
         // and aligned.
         let avail_index: u16 = avail_ring_vslice
@@ -359,28 +370,30 @@ impl SplitQueue {
         let mut remain_len = length;
         let mut descriptors = vec![];
         while remain_len > 0 {
-            match self.peek() {
-                Some(desc) => {
-                    let available_bytes = desc.writer.available_bytes();
-                    descriptors.push(desc);
-                    self.next_avail += Wrapping(1);
-                    if available_bytes >= remain_len {
-                        if self.features & ((1u64) << VIRTIO_RING_F_EVENT_IDX) != 0 {
-                            self.set_avail_event(self.next_avail);
-                        }
-                        return Some(descriptors);
-                    } else {
-                        remain_len -= available_bytes;
-                    }
+            let Some(desc) = self.peek().or_else(|| {
+                if self.features & ((1u64) << VIRTIO_RING_F_EVENT_IDX) != 0 {
+                    self.set_avail_event(self.next_avail);
+                    // Re-check `avail.idx` after `set_avail_event`'s `SeqCst` fence so a
+                    // descriptor published concurrently is not missed without a driver kick.
+                    self.peek()
+                } else {
+                    None
                 }
-                None => {
-                    if self.features & ((1u64) << VIRTIO_RING_F_EVENT_IDX) != 0 {
-                        self.set_avail_event(self.next_avail);
-                    }
-                    // Reverse the effect of pop
-                    self.next_avail -= Wrapping(descriptors.len() as u16);
-                    return None;
+            }) else {
+                // Reverse the effect of pop
+                self.next_avail -= Wrapping(descriptors.len() as u16);
+                return None;
+            };
+            let available_bytes = desc.writer.available_bytes();
+            descriptors.push(desc);
+            self.next_avail += Wrapping(1);
+            if available_bytes >= remain_len {
+                if self.features & ((1u64) << VIRTIO_RING_F_EVENT_IDX) != 0 {
+                    self.set_avail_event(self.next_avail);
                 }
+                return Some(descriptors);
+            } else {
+                remain_len -= available_bytes;
             }
         }
         None
